@@ -66,32 +66,11 @@ CATEGORY_MAP: dict[str, list[str]] = {
     ],
 }
 
-ALL_CATEGORIES = list(CATEGORY_MAP.keys()) + ["Action Required"]
-ALL_SUB_CATEGORIES = sorted(
-    {sub for subs in CATEGORY_MAP.values() for sub in subs} | {"Uncategorized"}
-)
+ALL_CATEGORIES = list(CATEGORY_MAP.keys())
 
 
-def get_valid_subcategories(category: str) -> list[str]:
-    if category in CATEGORY_MAP:
-        return CATEGORY_MAP[category] + ["Uncategorized"]
-    return ["Uncategorized"]
-
-
-def enforce_subcategory_validity(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    for idx in out.index:
-        cat = out.at[idx, "Category"]
-        if cat not in ALL_CATEGORIES:
-            cat = "Action Required"
-            out.at[idx, "Category"] = cat
-        allowed = set(get_valid_subcategories(cat))
-        sub = out.at[idx, "Sub-Category"]
-        if sub not in allowed:
-            out.at[idx, "Sub-Category"] = "Uncategorized"
-    if "Debit" in out.columns and "Credit" in out.columns:
-        out["Amount"] = out["Credit"] - out["Debit"]
-    return out
+def get_subcategories(category: str) -> list[str]:
+    return CATEGORY_MAP.get(category, [])
 
 
 # --- 3. BANK COLUMN MAPPINGS & EXTRACTION ---
@@ -171,8 +150,9 @@ def process_initial_data(
         closing_balance = opening_balance + total_credit - total_debit
         std["Calculated Balance"] = opening_balance + std["Amount"].cumsum()
 
-    std["Category"] = "Action Required"
-    std["Sub-Category"] = "Uncategorized"
+    # None = not yet answered by user (no auto-fill)
+    std["Category"] = None
+    std["Sub-Category"] = None
     std = std.reset_index(drop=True)
 
     summary = {
@@ -185,23 +165,48 @@ def process_initial_data(
     return std, summary
 
 
-def build_category_summary(df: pd.DataFrame) -> pd.DataFrame:
-    rows = []
+def build_summary_tables(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    cat_rows = []
     for cat in ALL_CATEGORIES:
         sub_df = df[df["Category"] == cat]
-        debit_sum = float(sub_df["Debit"].sum()) if not sub_df.empty else 0.0
-        credit_sum = float(sub_df["Credit"].sum()) if not sub_df.empty else 0.0
-        amt_sum = float(sub_df["Amount"].sum()) if not sub_df.empty else 0.0
-        rows.append(
+        cat_rows.append(
             {
                 "Category": cat,
-                "Transactions": len(sub_df),
-                "Total Debit": debit_sum,
-                "Total Credit": credit_sum,
-                "Amount (Credit - Debit)": amt_sum,
+                "Items": len(sub_df),
+                "Debit": float(sub_df["Debit"].sum()) if not sub_df.empty else 0.0,
+                "Credit": float(sub_df["Credit"].sum()) if not sub_df.empty else 0.0,
+                "Amount (Cr - Dr)": float(sub_df["Amount"].sum()) if not sub_df.empty else 0.0,
             }
         )
-    return pd.DataFrame(rows)
+
+    untagged = df[df["Category"].isna()]
+    if not untagged.empty:
+        cat_rows.append(
+            {
+                "Category": "Pending",
+                "Items": len(untagged),
+                "Debit": float(untagged["Debit"].sum()),
+                "Credit": float(untagged["Credit"].sum()),
+                "Amount (Cr - Dr)": float(untagged["Amount"].sum()),
+            }
+        )
+
+    tagged = df[df["Category"].notna() & df["Sub-Category"].notna()]
+    if not tagged.empty:
+        sub_summary = (
+            tagged.groupby(["Category", "Sub-Category"], as_index=False)
+            .agg(
+                Items=("Description", "count"),
+                Debit=("Debit", "sum"),
+                Credit=("Credit", "sum"),
+                Amount=("Amount", "sum"),
+            )
+            .sort_values(["Category", "Debit", "Credit"], ascending=[True, False, False])
+        )
+    else:
+        sub_summary = pd.DataFrame(columns=["Category", "Sub-Category", "Items", "Debit", "Credit", "Amount"])
+
+    return pd.DataFrame(cat_rows), sub_summary
 
 
 # --- 4. SIDEBAR UPLOADER ---
@@ -234,7 +239,9 @@ with st.sidebar:
                 st.session_state["statement_df"] = statement_df
                 st.session_state["balance_summary"] = balance_summary
                 st.session_state["uploaded_filename"] = uploaded_file.name
-                st.success("Statement loaded.")
+                st.session_state["current_idx"] = 0
+                st.session_state["show_summary"] = False
+                st.rerun()
             except Exception as exc:
                 st.error(f"Could not process file: {exc}")
 
@@ -247,8 +254,10 @@ st.markdown(
 if "statement_df" in st.session_state:
     df_view = st.session_state["statement_df"]
     summary = st.session_state["balance_summary"]
-
-    st.caption(f"Loaded file: **{st.session_state.get('uploaded_filename', 'Statement')}** ({len(df_view)} rows)")
+    total_rows = len(df_view)
+    cur_idx = int(st.session_state.get("current_idx", 0))
+    cur_idx = max(0, min(cur_idx, total_rows - 1))
+    st.session_state["current_idx"] = cur_idx
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Opening Balance", f"₹{summary['opening_balance']:,.2f}")
@@ -260,142 +269,122 @@ if "statement_df" in st.session_state:
         delta=f"₹{summary['net_flow']:,.2f} net",
     )
 
-    # Bulk tag matching descriptions right now (no rule saving needed)
-    st.markdown("### ⚡ Bulk Tag Matching Descriptions")
-    pending_df = df_view[df_view["Category"] == "Action Required"]
-    desc_source = pending_df if not pending_df.empty else df_view
+    answered_count = int((df_view["Category"].notna() & df_view["Sub-Category"].notna()).sum())
+    all_done = answered_count == total_rows
 
-    grouped_counts = (
-        desc_source.groupby("Description", as_index=False)
-        .agg(
-            Count=("Description", "count"),
-            Total_Debit=("Debit", "sum"),
-            Total_Credit=("Credit", "sum"),
-            Total_Amount=("Amount", "sum"),
-        )
-        .sort_values(["Count", "Total_Debit"], ascending=[False, False])
-    )
+    if not st.session_state.get("show_summary", False) and not all_done:
+        row = df_view.iloc[cur_idx]
+        st.progress(answered_count / total_rows if total_rows else 1.0)
+        st.caption(f"Line item **{cur_idx + 1} of {total_rows}**  |  Completed: **{answered_count}/{total_rows}**")
 
-    if not grouped_counts.empty:
-        desc_options = grouped_counts["Description"].tolist()
-        desc_labels = {
-            row["Description"]: (
-                f"{row['Description']}  ({row['Count']} rows | Dr ₹{row['Total_Debit']:,.0f} | "
-                f"Cr ₹{row['Total_Credit']:,.0f} | Amt ₹{row['Total_Amount']:,.0f})"
-            )
-            for _, row in grouped_counts.iterrows()
-        }
+        st.markdown("#### Line Item Details")
+        d1, d2, d3, d4, d5 = st.columns([1.5, 3.5, 1.5, 1.5, 1.5])
+        d1.write(f"**Date:** {row['Date']}")
+        d2.write(f"**Description:** {row['Description']}")
+        d3.write(f"**Debit:** ₹{row['Debit']:,.2f}")
+        d4.write(f"**Credit:** ₹{row['Credit']:,.2f}")
+        d5.write(f"**Amount:** ₹{row['Amount']:,.2f}")
 
-        b1, b2, b3, b4 = st.columns([3, 1.5, 1.5, 1])
-        with b1:
-            selected_descs = st.multiselect(
-                "Pick Description(s) to Tag Together",
-                options=desc_options,
-                default=[desc_options[0]],
-                format_func=lambda x: desc_labels.get(x, x),
-                key="bulk_desc_multi",
+        existing_cat = row["Category"] if row["Category"] in ALL_CATEGORIES else None
+        cat_index = ALL_CATEGORIES.index(existing_cat) if existing_cat is not None else None
+
+        c1, c2 = st.columns(2)
+        with c1:
+            chosen_cat = st.selectbox(
+                "Select Category",
+                options=ALL_CATEGORIES,
+                index=cat_index,
+                placeholder="Choose a category...",
+                key=f"cat_picker_{cur_idx}",
             )
-        with b2:
-            bulk_cat = st.selectbox("Category", ALL_CATEGORIES, key="bulk_cat_select")
-        with b3:
-            valid_bulk_subs = get_valid_subcategories(bulk_cat)
-            bulk_sub = st.selectbox(
-                f"Sub-Category ({bulk_cat})",
-                valid_bulk_subs,
-                key="bulk_sub_select",
+        with c2:
+            valid_subs = get_subcategories(chosen_cat) if chosen_cat else []
+            existing_sub = row["Sub-Category"] if row["Sub-Category"] in valid_subs else None
+            sub_index = valid_subs.index(existing_sub) if existing_sub is not None else None
+            chosen_sub = st.selectbox(
+                "Select Sub-Category",
+                options=valid_subs,
+                index=sub_index,
+                placeholder="Choose a sub-category..." if chosen_cat else "Select Category first...",
+                disabled=not chosen_cat,
+                key=f"sub_picker_{cur_idx}",
             )
-        with b4:
-            st.write("")
-            st.write("")
-            if st.button("Apply", use_container_width=True) and selected_descs:
-                updated = df_view.copy()
-                target_set = {str(d).strip() for d in selected_descs}
-                mask = updated["Description"].astype(str).str.strip().isin(target_set)
-                updated.loc[mask, "Category"] = bulk_cat
-                updated.loc[mask, "Sub-Category"] = bulk_sub
-                st.session_state["statement_df"] = enforce_subcategory_validity(updated)
+
+        n1, n2, n3, n4 = st.columns([1, 1, 2, 1.5])
+        with n1:
+            if st.button("⬅️ Previous", use_container_width=True, disabled=cur_idx == 0):
+                st.session_state["current_idx"] = cur_idx - 1
+                st.rerun()
+        with n2:
+            if st.button("Next ➡️", use_container_width=True, disabled=cur_idx >= total_rows - 1):
+                st.session_state["current_idx"] = cur_idx + 1
+                st.rerun()
+        with n3:
+            if st.button("Save & Next", type="primary", use_container_width=True):
+                if not chosen_cat or not chosen_sub:
+                    st.warning("Please select both a Category and a Sub-Category.")
+                else:
+                    updated = df_view.copy()
+                    updated.at[cur_idx, "Category"] = chosen_cat
+                    updated.at[cur_idx, "Sub-Category"] = chosen_sub
+                    st.session_state["statement_df"] = updated
+
+                    new_done = int((updated["Category"].notna() & updated["Sub-Category"].notna()).sum())
+                    if new_done == total_rows:
+                        st.session_state["show_summary"] = True
+                    elif cur_idx < total_rows - 1:
+                        st.session_state["current_idx"] = cur_idx + 1
+                    st.rerun()
+        with n4:
+            if st.button("View Summary", use_container_width=True):
+                st.session_state["show_summary"] = True
                 st.rerun()
     else:
-        st.success("All transactions have been categorized!")
+        st.success(f"Summary ready ({answered_count}/{total_rows} line items categorized).")
+        if not all_done:
+            if st.button("↩️ Continue Line-by-Line Items"):
+                st.session_state["show_summary"] = False
+                st.rerun()
 
-    # Unified table showing Date, Description, Debit, Credit, Amount, Category, Sub-Category
-    st.markdown("### 📝 Transactions")
-    filter_cat = st.selectbox("Filter by Category", ["All"] + ALL_CATEGORIES, key="table_filter_cat")
-    table_to_show = df_view if filter_cat == "All" else df_view[df_view["Category"] == filter_cat]
+        cat_sum_df, sub_sum_df = build_summary_tables(df_view)
 
-    edited_df = st.data_editor(
-        table_to_show,
-        use_container_width=True,
-        num_rows="fixed",
-        column_config={
-            "Debit": st.column_config.NumberColumn("Debit (₹)", format="₹%.2f"),
-            "Credit": st.column_config.NumberColumn("Credit (₹)", format="₹%.2f"),
-            "Amount": st.column_config.NumberColumn("Amount (Cr - Dr) (₹)", format="₹%.2f"),
-            "Category": st.column_config.SelectboxColumn(
-                "Category",
-                options=ALL_CATEGORIES,
-                required=True,
+        st.markdown("### 📊 Category Summary")
+        st.dataframe(
+            cat_sum_df.style.format(
+                {
+                    "Debit": "₹{:,.2f}",
+                    "Credit": "₹{:,.2f}",
+                    "Amount (Cr - Dr)": "₹{:,.2f}",
+                }
             ),
-            "Sub-Category": st.column_config.SelectboxColumn(
-                "Sub-Category",
-                options=ALL_SUB_CATEGORIES,
-                required=True,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.markdown("### 📂 Sub-Category Summary")
+        st.dataframe(
+            sub_sum_df.style.format(
+                {
+                    "Debit": "₹{:,.2f}",
+                    "Credit": "₹{:,.2f}",
+                    "Amount": "₹{:,.2f}",
+                }
             ),
-        },
-        key="master_statement_editor",
-    )
+            use_container_width=True,
+            hide_index=True,
+        )
 
-    if not edited_df.equals(table_to_show):
-        merged = df_view.copy()
-        merged.loc[edited_df.index, edited_df.columns] = edited_df
-        st.session_state["statement_df"] = enforce_subcategory_validity(merged)
-        st.rerun()
-
-    # Category Summary
-    st.markdown("### 📊 Category Summary")
-    cat_summary = build_category_summary(st.session_state["statement_df"])
-    st.dataframe(
-        cat_summary.style.format(
-            {
-                "Total Debit": "₹{:,.2f}",
-                "Total Credit": "₹{:,.2f}",
-                "Amount (Credit - Debit)": "₹{:,.2f}",
-            }
-        ),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    # Sub-Category Summary per Category
-    st.markdown("### 📂 Sub-Category Summary")
-    for cat in CATEGORY_MAP:
-        cat_rows = st.session_state["statement_df"][
-            st.session_state["statement_df"]["Category"] == cat
-        ]
-        with st.expander(f"{cat} ({len(cat_rows)} rows)"):
-            if not cat_rows.empty:
-                sub_summary = (
-                    cat_rows.groupby("Sub-Category", as_index=False)
-                    .agg(
-                        Transactions=("Description", "count"),
-                        Total_Debit=("Debit", "sum"),
-                        Total_Credit=("Credit", "sum"),
-                        Total_Amount=("Amount", "sum"),
-                    )
-                    .sort_values(["Total_Debit", "Total_Credit"], ascending=False)
-                )
-                st.dataframe(
-                    sub_summary.style.format(
-                        {
-                            "Total_Debit": "₹{:,.2f}",
-                            "Total_Credit": "₹{:,.2f}",
-                            "Total_Amount": "₹{:,.2f}",
-                        }
-                    ),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-            else:
-                st.caption("No transactions assigned yet.")
+        st.markdown("### 📋 All Line Items")
+        st.dataframe(
+            df_view.style.format(
+                {
+                    "Debit": "₹{:,.2f}",
+                    "Credit": "₹{:,.2f}",
+                    "Amount": "₹{:,.2f}",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
 else:
     st.info("Select your bank format in the sidebar, upload a CSV or XLSX statement, and click **Load Statement**.")

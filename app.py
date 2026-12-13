@@ -1,7 +1,10 @@
+import json
 import os
 import numpy as np
 import pandas as pd
 import streamlit as st
+
+RULES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules.json")
 
 # --- 1. PAGE CONFIG & THEME ---
 st.set_page_config(page_title="MoneyMentor Pro", layout="wide", page_icon="⚡")
@@ -21,7 +24,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# --- 2. EXACT TAXONOMY (NO AUTO-FILLS) ---
+# --- 2. EXACT TAXONOMY ---
 CATEGORY_MAP: dict[str, list[str]] = {
     "Income": [
         "Salary",
@@ -92,14 +95,49 @@ def enforce_subcategory_validity(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def init_blank_categories(df: pd.DataFrame) -> pd.DataFrame:
+# --- 3. SAVED RULES PERSISTENCE ---
+def load_saved_rules() -> dict[str, dict[str, str]]:
+    if not os.path.exists(RULES_FILE):
+        return {}
+    try:
+        with open(RULES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        cleaned: dict[str, dict[str, str]] = {}
+        for desc, rule in data.items():
+            if not isinstance(rule, dict):
+                continue
+            cat = rule.get("Category", "Action Required")
+            sub = rule.get("Sub-Category", "Uncategorized")
+            if cat in ALL_CATEGORIES and sub in set(get_valid_subcategories(cat)):
+                cleaned[str(desc).strip()] = {"Category": cat, "Sub-Category": sub}
+        return cleaned
+    except Exception:
+        return {}
+
+
+def save_rules(rules: dict[str, dict[str, str]]) -> None:
+    with open(RULES_FILE, "w", encoding="utf-8") as f:
+        json.dump(rules, f, indent=2, ensure_ascii=False)
+
+
+def apply_rules_to_df(df: pd.DataFrame, rules: dict[str, dict[str, str]]) -> pd.DataFrame:
     out = df.copy()
-    out["Category"] = "Action Required"
-    out["Sub-Category"] = "Uncategorized"
-    return out
+    if "Category" not in out.columns:
+        out["Category"] = "Action Required"
+    if "Sub-Category" not in out.columns:
+        out["Sub-Category"] = "Uncategorized"
+
+    for idx in out.index:
+        desc = str(out.at[idx, "Description"]).strip()
+        if desc in rules:
+            out.at[idx, "Category"] = rules[desc]["Category"]
+            out.at[idx, "Sub-Category"] = rules[desc]["Sub-Category"]
+    return enforce_subcategory_validity(out)
 
 
-# --- 3. BANK COLUMN MAPPINGS & EXTRACTION ---
+# --- 4. BANK COLUMN MAPPINGS & EXTRACTION ---
 MAPPINGS = {
     "HDFC Bank": {
         "date": "Date",
@@ -139,6 +177,8 @@ def process_initial_data(
     mapping: dict[str, str | None],
     manual_opening_balance: float = 0.0,
     use_manual_opening: bool = False,
+    rules: dict[str, dict[str, str]] | None = None,
+    use_saved_rules: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     df = df.copy()
     df.columns = [str(c).strip() for c in df.columns]
@@ -175,7 +215,12 @@ def process_initial_data(
         closing_balance = opening_balance + total_credit - total_debit
         std["Calculated Balance"] = opening_balance + (std["Credit"] - std["Debit"]).cumsum()
 
-    std = init_blank_categories(std).reset_index(drop=True)
+    std["Category"] = "Action Required"
+    std["Sub-Category"] = "Uncategorized"
+    if use_saved_rules and rules:
+        std = apply_rules_to_df(std, rules)
+
+    std = std.reset_index(drop=True)
 
     summary = {
         "opening_balance": opening_balance,
@@ -205,7 +250,11 @@ def build_category_summary(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-# --- 4. SIDEBAR UPLOADER ---
+# Initialize saved rules in session state
+if "saved_rules" not in st.session_state:
+    st.session_state["saved_rules"] = load_saved_rules()
+
+# --- 5. SIDEBAR UPLOADER & RULES ---
 with st.sidebar:
     st.markdown("### 🛠️ Statement Upload")
     bank_choice = st.selectbox("Select Bank Format", list(MAPPINGS.keys()))
@@ -217,6 +266,11 @@ with st.sidebar:
         step=100.0,
         format="%.2f",
         disabled=not use_manual_opening,
+    )
+
+    use_saved_rules = st.checkbox(
+        f"Auto-apply saved rules ({len(st.session_state['saved_rules'])} saved)",
+        value=True,
     )
 
     uploaded_file = st.file_uploader("Upload Statement File", type=["csv", "xlsx"])
@@ -231,6 +285,8 @@ with st.sidebar:
                     MAPPINGS[bank_choice],
                     manual_opening_balance=manual_opening,
                     use_manual_opening=use_manual_opening,
+                    rules=st.session_state["saved_rules"],
+                    use_saved_rules=use_saved_rules,
                 )
                 st.session_state["statement_df"] = statement_df
                 st.session_state["balance_summary"] = balance_summary
@@ -239,7 +295,19 @@ with st.sidebar:
             except Exception as exc:
                 st.error(f"Could not process file: {exc}")
 
-# --- 5. MAIN VIEW ---
+    if st.session_state["saved_rules"]:
+        with st.expander(f"💾 Saved Rules ({len(st.session_state['saved_rules'])})"):
+            rules_preview = [
+                {"Description": k, "Category": v["Category"], "Sub-Category": v["Sub-Category"]}
+                for k, v in st.session_state["saved_rules"].items()
+            ]
+            st.dataframe(pd.DataFrame(rules_preview), use_container_width=True, hide_index=True)
+            if st.button("🗑️ Clear Saved Rules", use_container_width=True):
+                st.session_state["saved_rules"] = {}
+                save_rules({})
+                st.rerun()
+
+# --- 6. MAIN VIEW ---
 st.markdown(
     """<div class="dashboard-title"><h1>⚡ MoneyMentor <span style='color:#FFD700;'>Pro</span></h1></div>""",
     unsafe_allow_html=True,
@@ -261,36 +329,76 @@ if "statement_df" in st.session_state:
         delta=f"₹{summary['net_flow']:,.2f} net",
     )
 
-    # Quick Category + Dynamic Sub-Category Picker for 1 or multiple rows
-    st.markdown("### ⚡ Quick Category Assigner")
-    q1, q2, q3, q4 = st.columns([2, 2, 2, 1])
-    max_idx = max(len(df_view) - 1, 0)
-    with q1:
-        row_range = st.slider("Row Index Range", min_value=0, max_value=max_idx, value=(0, 0))
-    with q2:
-        quick_cat = st.selectbox("Category", ALL_CATEGORIES, key="quick_cat_select")
-    with q3:
-        valid_subs_for_quick = get_valid_subcategories(quick_cat)
-        quick_sub = st.selectbox(
-            f"Sub-Category ({quick_cat})",
-            valid_subs_for_quick,
-            key="quick_sub_select",
-        )
-    with q4:
-        st.write("")
-        st.write("")
-        if st.button("Apply", use_container_width=True):
-            start_i, end_i = row_range
-            updated = df_view.copy()
-            updated.loc[start_i:end_i, "Category"] = quick_cat
-            updated.loc[start_i:end_i, "Sub-Category"] = quick_sub
-            st.session_state["statement_df"] = enforce_subcategory_validity(updated)
-            st.rerun()
+    # Grouped Description Tagging (fastest way to clear repeated descriptions)
+    st.markdown("### ⚡ Tag by Unique Description")
+    pending_df = df_view[df_view["Category"] == "Action Required"]
+    desc_source = pending_df if not pending_df.empty else df_view
 
-    # Single unified table for direct inline edits
+    grouped_counts = (
+        desc_source.groupby("Description", as_index=False)
+        .agg(Count=("Description", "count"), Total_Debit=("Debit", "sum"), Total_Credit=("Credit", "sum"))
+        .sort_values(["Count", "Total_Debit"], ascending=[False, False])
+    )
+
+    if not grouped_counts.empty:
+        desc_options = grouped_counts["Description"].tolist()
+        desc_labels = {
+            row["Description"]: (
+                f"{row['Description']}  —  ({row['Count']}x | Dr ₹{row['Total_Debit']:,.0f} | Cr ₹{row['Total_Credit']:,.0f})"
+            )
+            for _, row in grouped_counts.iterrows()
+        }
+
+        g1, g2, g3 = st.columns([3, 1.5, 1.5])
+        with g1:
+            selected_desc = st.selectbox(
+                "Select Description (sorted by frequency)",
+                options=desc_options,
+                format_func=lambda x: desc_labels.get(x, x),
+                key="grouped_desc_select",
+            )
+        with g2:
+            bulk_cat = st.selectbox("Category", ALL_CATEGORIES, key="bulk_cat_select")
+        with g3:
+            valid_bulk_subs = get_valid_subcategories(bulk_cat)
+            bulk_sub = st.selectbox(
+                f"Sub-Category ({bulk_cat})",
+                valid_bulk_subs,
+                key="bulk_sub_select",
+            )
+
+        b1, b2 = st.columns([2, 1])
+        with b1:
+            remember_rule = st.checkbox("Save this rule to `rules.json` for future statements", value=True)
+        with b2:
+            if st.button("✅ Tag All Matching Rows", use_container_width=True):
+                updated = df_view.copy()
+                mask = updated["Description"].astype(str).str.strip() == str(selected_desc).strip()
+                updated.loc[mask, "Category"] = bulk_cat
+                updated.loc[mask, "Sub-Category"] = bulk_sub
+                updated = enforce_subcategory_validity(updated)
+                st.session_state["statement_df"] = updated
+
+                if remember_rule and bulk_cat != "Action Required":
+                    rules_copy = dict(st.session_state["saved_rules"])
+                    rules_copy[str(selected_desc).strip()] = {
+                        "Category": bulk_cat,
+                        "Sub-Category": updated.loc[mask, "Sub-Category"].iloc[0],
+                    }
+                    st.session_state["saved_rules"] = rules_copy
+                    save_rules(rules_copy)
+
+                st.rerun()
+    else:
+        st.success("All transactions have been categorized!")
+
+    # Single unified table for viewing and inline tweaking
     st.markdown("### 📝 Master Statement Editor")
+    filter_cat = st.selectbox("Filter Table by Category", ["All"] + ALL_CATEGORIES, key="table_filter_cat")
+    table_to_show = df_view if filter_cat == "All" else df_view[df_view["Category"] == filter_cat]
+
     edited_df = st.data_editor(
-        df_view,
+        table_to_show,
         use_container_width=True,
         num_rows="fixed",
         column_config={
@@ -310,8 +418,10 @@ if "statement_df" in st.session_state:
         key="master_statement_editor",
     )
 
-    if not edited_df.equals(df_view):
-        st.session_state["statement_df"] = enforce_subcategory_validity(edited_df)
+    if not edited_df.equals(table_to_show):
+        merged = df_view.copy()
+        merged.loc[edited_df.index, edited_df.columns] = edited_df
+        st.session_state["statement_df"] = enforce_subcategory_validity(merged)
         st.rerun()
 
     # Category Summary

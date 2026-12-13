@@ -1,10 +1,7 @@
-import json
 import os
 import numpy as np
 import pandas as pd
 import streamlit as st
-
-RULES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules.json")
 
 # --- 1. PAGE CONFIG & THEME ---
 st.set_page_config(page_title="MoneyMentor Pro", layout="wide", page_icon="⚡")
@@ -24,7 +21,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# --- 2. EXACT TAXONOMY ---
+# --- 2. EXACT TAXONOMY (NO AUTO-FILLS) ---
 CATEGORY_MAP: dict[str, list[str]] = {
     "Income": [
         "Salary",
@@ -92,52 +89,12 @@ def enforce_subcategory_validity(df: pd.DataFrame) -> pd.DataFrame:
         sub = out.at[idx, "Sub-Category"]
         if sub not in allowed:
             out.at[idx, "Sub-Category"] = "Uncategorized"
+    if "Debit" in out.columns and "Credit" in out.columns:
+        out["Amount"] = out["Credit"] - out["Debit"]
     return out
 
 
-# --- 3. SAVED RULES PERSISTENCE ---
-def load_saved_rules() -> dict[str, dict[str, str]]:
-    if not os.path.exists(RULES_FILE):
-        return {}
-    try:
-        with open(RULES_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return {}
-        cleaned: dict[str, dict[str, str]] = {}
-        for desc, rule in data.items():
-            if not isinstance(rule, dict):
-                continue
-            cat = rule.get("Category", "Action Required")
-            sub = rule.get("Sub-Category", "Uncategorized")
-            if cat in ALL_CATEGORIES and sub in set(get_valid_subcategories(cat)):
-                cleaned[str(desc).strip()] = {"Category": cat, "Sub-Category": sub}
-        return cleaned
-    except Exception:
-        return {}
-
-
-def save_rules(rules: dict[str, dict[str, str]]) -> None:
-    with open(RULES_FILE, "w", encoding="utf-8") as f:
-        json.dump(rules, f, indent=2, ensure_ascii=False)
-
-
-def apply_rules_to_df(df: pd.DataFrame, rules: dict[str, dict[str, str]]) -> pd.DataFrame:
-    out = df.copy()
-    if "Category" not in out.columns:
-        out["Category"] = "Action Required"
-    if "Sub-Category" not in out.columns:
-        out["Sub-Category"] = "Uncategorized"
-
-    for idx in out.index:
-        desc = str(out.at[idx, "Description"]).strip()
-        if desc in rules:
-            out.at[idx, "Category"] = rules[desc]["Category"]
-            out.at[idx, "Sub-Category"] = rules[desc]["Sub-Category"]
-    return enforce_subcategory_validity(out)
-
-
-# --- 4. BANK COLUMN MAPPINGS & EXTRACTION ---
+# --- 3. BANK COLUMN MAPPINGS & EXTRACTION ---
 MAPPINGS = {
     "HDFC Bank": {
         "date": "Date",
@@ -177,8 +134,6 @@ def process_initial_data(
     mapping: dict[str, str | None],
     manual_opening_balance: float = 0.0,
     use_manual_opening: bool = False,
-    rules: dict[str, dict[str, str]] | None = None,
-    use_saved_rules: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     df = df.copy()
     df.columns = [str(c).strip() for c in df.columns]
@@ -193,6 +148,7 @@ def process_initial_data(
     std["Description"] = df[mapping["description"]].astype(str).str.strip()
     std["Debit"] = _clean_numeric_col(df[mapping["debit"]]).fillna(0.0)
     std["Credit"] = _clean_numeric_col(df[mapping["credit"]]).fillna(0.0)
+    std["Amount"] = std["Credit"] - std["Debit"]
 
     total_debit = float(std["Debit"].sum())
     total_credit = float(std["Credit"].sum())
@@ -213,13 +169,10 @@ def process_initial_data(
     else:
         opening_balance = float(manual_opening_balance)
         closing_balance = opening_balance + total_credit - total_debit
-        std["Calculated Balance"] = opening_balance + (std["Credit"] - std["Debit"]).cumsum()
+        std["Calculated Balance"] = opening_balance + std["Amount"].cumsum()
 
     std["Category"] = "Action Required"
     std["Sub-Category"] = "Uncategorized"
-    if use_saved_rules and rules:
-        std = apply_rules_to_df(std, rules)
-
     std = std.reset_index(drop=True)
 
     summary = {
@@ -238,23 +191,20 @@ def build_category_summary(df: pd.DataFrame) -> pd.DataFrame:
         sub_df = df[df["Category"] == cat]
         debit_sum = float(sub_df["Debit"].sum()) if not sub_df.empty else 0.0
         credit_sum = float(sub_df["Credit"].sum()) if not sub_df.empty else 0.0
+        amt_sum = float(sub_df["Amount"].sum()) if not sub_df.empty else 0.0
         rows.append(
             {
                 "Category": cat,
                 "Transactions": len(sub_df),
                 "Total Debit": debit_sum,
                 "Total Credit": credit_sum,
-                "Net (Credit - Debit)": credit_sum - debit_sum,
+                "Amount (Credit - Debit)": amt_sum,
             }
         )
     return pd.DataFrame(rows)
 
 
-# Initialize saved rules in session state
-if "saved_rules" not in st.session_state:
-    st.session_state["saved_rules"] = load_saved_rules()
-
-# --- 5. SIDEBAR UPLOADER & RULES ---
+# --- 4. SIDEBAR UPLOADER ---
 with st.sidebar:
     st.markdown("### 🛠️ Statement Upload")
     bank_choice = st.selectbox("Select Bank Format", list(MAPPINGS.keys()))
@@ -266,11 +216,6 @@ with st.sidebar:
         step=100.0,
         format="%.2f",
         disabled=not use_manual_opening,
-    )
-
-    use_saved_rules = st.checkbox(
-        f"Auto-apply saved rules ({len(st.session_state['saved_rules'])} saved)",
-        value=True,
     )
 
     uploaded_file = st.file_uploader("Upload Statement File", type=["csv", "xlsx"])
@@ -285,8 +230,6 @@ with st.sidebar:
                     MAPPINGS[bank_choice],
                     manual_opening_balance=manual_opening,
                     use_manual_opening=use_manual_opening,
-                    rules=st.session_state["saved_rules"],
-                    use_saved_rules=use_saved_rules,
                 )
                 st.session_state["statement_df"] = statement_df
                 st.session_state["balance_summary"] = balance_summary
@@ -295,19 +238,7 @@ with st.sidebar:
             except Exception as exc:
                 st.error(f"Could not process file: {exc}")
 
-    if st.session_state["saved_rules"]:
-        with st.expander(f"💾 Saved Rules ({len(st.session_state['saved_rules'])})"):
-            rules_preview = [
-                {"Description": k, "Category": v["Category"], "Sub-Category": v["Sub-Category"]}
-                for k, v in st.session_state["saved_rules"].items()
-            ]
-            st.dataframe(pd.DataFrame(rules_preview), use_container_width=True, hide_index=True)
-            if st.button("🗑️ Clear Saved Rules", use_container_width=True):
-                st.session_state["saved_rules"] = {}
-                save_rules({})
-                st.rerun()
-
-# --- 6. MAIN VIEW ---
+# --- 5. MAIN VIEW ---
 st.markdown(
     """<div class="dashboard-title"><h1>⚡ MoneyMentor <span style='color:#FFD700;'>Pro</span></h1></div>""",
     unsafe_allow_html=True,
@@ -329,14 +260,19 @@ if "statement_df" in st.session_state:
         delta=f"₹{summary['net_flow']:,.2f} net",
     )
 
-    # Grouped Description Tagging (fastest way to clear repeated descriptions)
-    st.markdown("### ⚡ Tag by Unique Description")
+    # Bulk tag matching descriptions right now (no rule saving needed)
+    st.markdown("### ⚡ Bulk Tag Matching Descriptions")
     pending_df = df_view[df_view["Category"] == "Action Required"]
     desc_source = pending_df if not pending_df.empty else df_view
 
     grouped_counts = (
         desc_source.groupby("Description", as_index=False)
-        .agg(Count=("Description", "count"), Total_Debit=("Debit", "sum"), Total_Credit=("Credit", "sum"))
+        .agg(
+            Count=("Description", "count"),
+            Total_Debit=("Debit", "sum"),
+            Total_Credit=("Credit", "sum"),
+            Total_Amount=("Amount", "sum"),
+        )
         .sort_values(["Count", "Total_Debit"], ascending=[False, False])
     )
 
@@ -344,57 +280,47 @@ if "statement_df" in st.session_state:
         desc_options = grouped_counts["Description"].tolist()
         desc_labels = {
             row["Description"]: (
-                f"{row['Description']}  —  ({row['Count']}x | Dr ₹{row['Total_Debit']:,.0f} | Cr ₹{row['Total_Credit']:,.0f})"
+                f"{row['Description']}  ({row['Count']} rows | Dr ₹{row['Total_Debit']:,.0f} | "
+                f"Cr ₹{row['Total_Credit']:,.0f} | Amt ₹{row['Total_Amount']:,.0f})"
             )
             for _, row in grouped_counts.iterrows()
         }
 
-        g1, g2, g3 = st.columns([3, 1.5, 1.5])
-        with g1:
-            selected_desc = st.selectbox(
-                "Select Description (sorted by frequency)",
+        b1, b2, b3, b4 = st.columns([3, 1.5, 1.5, 1])
+        with b1:
+            selected_descs = st.multiselect(
+                "Pick Description(s) to Tag Together",
                 options=desc_options,
+                default=[desc_options[0]],
                 format_func=lambda x: desc_labels.get(x, x),
-                key="grouped_desc_select",
+                key="bulk_desc_multi",
             )
-        with g2:
+        with b2:
             bulk_cat = st.selectbox("Category", ALL_CATEGORIES, key="bulk_cat_select")
-        with g3:
+        with b3:
             valid_bulk_subs = get_valid_subcategories(bulk_cat)
             bulk_sub = st.selectbox(
                 f"Sub-Category ({bulk_cat})",
                 valid_bulk_subs,
                 key="bulk_sub_select",
             )
-
-        b1, b2 = st.columns([2, 1])
-        with b1:
-            remember_rule = st.checkbox("Save this rule to `rules.json` for future statements", value=True)
-        with b2:
-            if st.button("✅ Tag All Matching Rows", use_container_width=True):
+        with b4:
+            st.write("")
+            st.write("")
+            if st.button("Apply", use_container_width=True) and selected_descs:
                 updated = df_view.copy()
-                mask = updated["Description"].astype(str).str.strip() == str(selected_desc).strip()
+                target_set = {str(d).strip() for d in selected_descs}
+                mask = updated["Description"].astype(str).str.strip().isin(target_set)
                 updated.loc[mask, "Category"] = bulk_cat
                 updated.loc[mask, "Sub-Category"] = bulk_sub
-                updated = enforce_subcategory_validity(updated)
-                st.session_state["statement_df"] = updated
-
-                if remember_rule and bulk_cat != "Action Required":
-                    rules_copy = dict(st.session_state["saved_rules"])
-                    rules_copy[str(selected_desc).strip()] = {
-                        "Category": bulk_cat,
-                        "Sub-Category": updated.loc[mask, "Sub-Category"].iloc[0],
-                    }
-                    st.session_state["saved_rules"] = rules_copy
-                    save_rules(rules_copy)
-
+                st.session_state["statement_df"] = enforce_subcategory_validity(updated)
                 st.rerun()
     else:
         st.success("All transactions have been categorized!")
 
-    # Single unified table for viewing and inline tweaking
-    st.markdown("### 📝 Master Statement Editor")
-    filter_cat = st.selectbox("Filter Table by Category", ["All"] + ALL_CATEGORIES, key="table_filter_cat")
+    # Unified table showing Date, Description, Debit, Credit, Amount, Category, Sub-Category
+    st.markdown("### 📝 Transactions")
+    filter_cat = st.selectbox("Filter by Category", ["All"] + ALL_CATEGORIES, key="table_filter_cat")
     table_to_show = df_view if filter_cat == "All" else df_view[df_view["Category"] == filter_cat]
 
     edited_df = st.data_editor(
@@ -404,6 +330,7 @@ if "statement_df" in st.session_state:
         column_config={
             "Debit": st.column_config.NumberColumn("Debit (₹)", format="₹%.2f"),
             "Credit": st.column_config.NumberColumn("Credit (₹)", format="₹%.2f"),
+            "Amount": st.column_config.NumberColumn("Amount (Cr - Dr) (₹)", format="₹%.2f"),
             "Category": st.column_config.SelectboxColumn(
                 "Category",
                 options=ALL_CATEGORIES,
@@ -432,7 +359,7 @@ if "statement_df" in st.session_state:
             {
                 "Total Debit": "₹{:,.2f}",
                 "Total Credit": "₹{:,.2f}",
-                "Net (Credit - Debit)": "₹{:,.2f}",
+                "Amount (Credit - Debit)": "₹{:,.2f}",
             }
         ),
         use_container_width=True,
@@ -453,6 +380,7 @@ if "statement_df" in st.session_state:
                         Transactions=("Description", "count"),
                         Total_Debit=("Debit", "sum"),
                         Total_Credit=("Credit", "sum"),
+                        Total_Amount=("Amount", "sum"),
                     )
                     .sort_values(["Total_Debit", "Total_Credit"], ascending=False)
                 )
@@ -461,6 +389,7 @@ if "statement_df" in st.session_state:
                         {
                             "Total_Debit": "₹{:,.2f}",
                             "Total_Credit": "₹{:,.2f}",
+                            "Total_Amount": "₹{:,.2f}",
                         }
                     ),
                     use_container_width=True,

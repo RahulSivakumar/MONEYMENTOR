@@ -22,56 +22,107 @@ st.markdown(
 )
 
 # --- 2. BANK COLUMN MAPPINGS & EXTRACTION ---
+# Optional 'balance' key: set to column name if your statement includes a running/closing balance column, or None
 MAPPINGS = {
     "HDFC Bank": {
         "date": "Date",
         "description": "Narration",
         "debit": "Withdrawal Amt.",
         "credit": "Deposit Amt.",
+        "balance": "Closing Balance",
     },
     "ICICI Bank": {
         "date": "Value Date",
         "description": "Description",
         "debit": "Debit",
         "credit": "Credit",
+        "balance": "Balance",
     },
     "SBI": {
         "date": "Date",
         "description": "Description",
         "debit": "Debit",
         "credit": "Credit",
+        "balance": "Balance",
     },
 }
 
 
-def process_initial_data(df: pd.DataFrame, mapping: dict[str, str]) -> pd.DataFrame:
+def _clean_numeric_col(series: pd.Series) -> pd.Series:
+    cleaned = (
+        series.astype(str)
+        .str.replace(r"[₹,\s]", "", regex=True)
+        .replace({"": np.nan, "nan": np.nan, "None": np.nan})
+    )
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
+def process_initial_data(
+    df: pd.DataFrame,
+    mapping: dict[str, str | None],
+    manual_opening_balance: float = 0.0,
+    use_manual_opening: bool = False,
+) -> tuple[pd.DataFrame, dict[str, float]]:
     df = df.copy()
     df.columns = [str(c).strip() for c in df.columns]
 
-    missing_cols = [col for col in mapping.values() if col not in df.columns]
+    required_keys = ["date", "description", "debit", "credit"]
+    missing_cols = [mapping[k] for k in required_keys if mapping.get(k) not in df.columns]
     if missing_cols:
         raise ValueError(f"Missing expected columns for selected bank format: {', '.join(missing_cols)}")
 
     std = pd.DataFrame()
     std["Date"] = df[mapping["date"]]
     std["Description"] = df[mapping["description"]].astype(str).str.strip()
+    std["Debit"] = _clean_numeric_col(df[mapping["debit"]]).fillna(0.0)
+    std["Credit"] = _clean_numeric_col(df[mapping["credit"]]).fillna(0.0)
 
-    for target_col, map_key in [("Debit", "debit"), ("Credit", "credit")]:
-        raw_series = (
-            df[mapping[map_key]]
-            .astype(str)
-            .str.replace(r"[₹,\s]", "", regex=True)
-            .replace({"": np.nan, "nan": np.nan, "None": np.nan})
-        )
-        std[target_col] = pd.to_numeric(raw_series, errors="coerce").fillna(0.0)
+    total_debit = float(std["Debit"].sum())
+    total_credit = float(std["Credit"].sum())
 
-    return std
+    bal_col_name = mapping.get("balance")
+    has_statement_balance = bool(bal_col_name and bal_col_name in df.columns)
+
+    if has_statement_balance and not use_manual_opening:
+        bal_series = _clean_numeric_col(df[bal_col_name]).dropna()
+        if bal_series.empty:
+            raise ValueError(f"Balance column '{bal_col_name}' has no valid numeric values.")
+        std["Statement Balance"] = _clean_numeric_col(df[bal_col_name])
+        closing_balance = float(bal_series.iloc[-1])
+        first_bal = float(bal_series.iloc[0])
+        first_debit = float(std["Debit"].iloc[0])
+        first_credit = float(std["Credit"].iloc[0])
+        # Balance after first row = opening + credit_0 - debit_0 => opening = bal_0 - credit_0 + debit_0
+        opening_balance = first_bal - first_credit + first_debit
+    else:
+        opening_balance = float(manual_opening_balance)
+        closing_balance = opening_balance + total_credit - total_debit
+        std["Calculated Balance"] = opening_balance + (std["Credit"] - std["Debit"]).cumsum()
+
+    summary = {
+        "opening_balance": opening_balance,
+        "closing_balance": closing_balance,
+        "total_debit": total_debit,
+        "total_credit": total_credit,
+        "net_flow": total_credit - total_debit,
+    }
+    return std, summary
 
 
 # --- 3. SIDEBAR UPLOADER ---
 with st.sidebar:
     st.markdown("### 🛠️ Statement Upload")
     bank_choice = st.selectbox("Select Bank Format", list(MAPPINGS.keys()))
+
+    use_manual_opening = st.checkbox("Enter Opening Balance manually", value=False)
+    manual_opening = st.number_input(
+        "Opening Balance (₹)",
+        value=0.0,
+        step=100.0,
+        format="%.2f",
+        disabled=not use_manual_opening,
+    )
+
     uploaded_file = st.file_uploader("Upload Statement File", type=["csv", "xlsx"])
 
     if uploaded_file is not None:
@@ -79,7 +130,14 @@ with st.sidebar:
             try:
                 ext = os.path.splitext(uploaded_file.name)[1].lower()
                 raw_df = pd.read_csv(uploaded_file) if ext == ".csv" else pd.read_excel(uploaded_file)
-                st.session_state["statement_df"] = process_initial_data(raw_df, MAPPINGS[bank_choice])
+                statement_df, balance_summary = process_initial_data(
+                    raw_df,
+                    MAPPINGS[bank_choice],
+                    manual_opening_balance=manual_opening,
+                    use_manual_opening=use_manual_opening,
+                )
+                st.session_state["statement_df"] = statement_df
+                st.session_state["balance_summary"] = balance_summary
                 st.session_state["uploaded_filename"] = uploaded_file.name
                 st.success("Statement loaded.")
             except Exception as exc:
@@ -93,12 +151,19 @@ st.markdown(
 
 if "statement_df" in st.session_state:
     df_view = st.session_state["statement_df"]
+    summary = st.session_state["balance_summary"]
+
     st.caption(f"Loaded file: **{st.session_state.get('uploaded_filename', 'Statement')}** ({len(df_view)} rows)")
 
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Total Debit", f"₹{df_view['Debit'].sum():,.2f}")
-    col2.metric("Total Credit", f"₹{df_view['Credit'].sum():,.2f}")
-    col3.metric("Net Flow (Credit - Debit)", f"₹{(df_view['Credit'].sum() - df_view['Debit'].sum()):,.2f}")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Opening Balance", f"₹{summary['opening_balance']:,.2f}")
+    m2.metric("Total Debit", f"₹{summary['total_debit']:,.2f}")
+    m3.metric("Total Credit", f"₹{summary['total_credit']:,.2f}")
+    m4.metric(
+        "Closing Balance",
+        f"₹{summary['closing_balance']:,.2f}",
+        delta=f"₹{summary['net_flow']:,.2f} net",
+    )
 
     st.dataframe(df_view, use_container_width=True)
 else:

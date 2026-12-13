@@ -67,9 +67,27 @@ CATEGORY_MAP: dict[str, list[str]] = {
 }
 
 ALL_CATEGORIES = list(CATEGORY_MAP.keys()) + ["Action Required"]
-ALL_SUB_CATEGORIES = sorted(
-    {sub for subs in CATEGORY_MAP.values() for sub in subs} | {"Uncategorized"}
-)
+
+
+def get_valid_subcategories(category: str) -> list[str]:
+    if category in CATEGORY_MAP:
+        return CATEGORY_MAP[category] + ["Uncategorized"]
+    return ["Uncategorized"]
+
+
+def enforce_subcategory_validity(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensures every row's Sub-Category belongs to its Category; resets invalid ones to 'Uncategorized'."""
+    out = df.copy()
+    for idx, row in out.iterrows():
+        cat = row.get("Category", "Action Required")
+        if cat not in ALL_CATEGORIES:
+            cat = "Action Required"
+            out.at[idx, "Category"] = cat
+        allowed = set(get_valid_subcategories(cat))
+        sub = row.get("Sub-Category", "Uncategorized")
+        if sub not in allowed:
+            out.at[idx, "Sub-Category"] = "Uncategorized"
+    return out
 
 
 def init_blank_categories(df: pd.DataFrame) -> pd.DataFrame:
@@ -167,6 +185,60 @@ def process_initial_data(
     return std, summary
 
 
+def build_category_summary(df: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for cat in ALL_CATEGORIES:
+        sub_df = df[df["Category"] == cat]
+        debit_sum = float(sub_df["Debit"].sum()) if not sub_df.empty else 0.0
+        credit_sum = float(sub_df["Credit"].sum()) if not sub_df.empty else 0.0
+        rows.append(
+            {
+                "Category": cat,
+                "Transactions": len(sub_df),
+                "Total Debit": debit_sum,
+                "Total Credit": credit_sum,
+                "Net (Credit - Debit)": credit_sum - debit_sum,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def render_category_editor(df_full: pd.DataFrame, target_category: str, widget_key: str) -> pd.DataFrame:
+    subset = df_full[df_full["Category"] == target_category].copy()
+    if subset.empty:
+        st.info(f"No transactions currently in **{target_category}**.")
+        return df_full
+
+    valid_subs = get_valid_subcategories(target_category)
+    edited_sub = st.data_editor(
+        subset,
+        use_container_width=True,
+        num_rows="fixed",
+        column_config={
+            "Debit": st.column_config.NumberColumn("Debit (₹)", format="₹%.2f"),
+            "Credit": st.column_config.NumberColumn("Credit (₹)", format="₹%.2f"),
+            "Category": st.column_config.SelectboxColumn(
+                "Category",
+                options=ALL_CATEGORIES,
+                required=True,
+            ),
+            "Sub-Category": st.column_config.SelectboxColumn(
+                f"Sub-Category ({target_category})",
+                options=valid_subs,
+                required=True,
+            ),
+        },
+        key=widget_key,
+    )
+
+    if not edited_sub.equals(subset):
+        updated_full = df_full.copy()
+        updated_full.loc[edited_sub.index, edited_sub.columns] = edited_sub
+        return enforce_subcategory_validity(updated_full)
+
+    return df_full
+
+
 # --- 4. SIDEBAR UPLOADER ---
 with st.sidebar:
     st.markdown("### 🛠️ Statement Upload")
@@ -223,48 +295,59 @@ if "statement_df" in st.session_state:
         delta=f"₹{summary['net_flow']:,.2f} net",
     )
 
-    st.markdown("### 📝 Transactions & Categories")
-    edited_df = st.data_editor(
-        df_view,
-        use_container_width=True,
-        num_rows="fixed",
-        column_config={
-            "Debit": st.column_config.NumberColumn("Debit (₹)", format="₹%.2f"),
-            "Credit": st.column_config.NumberColumn("Credit (₹)", format="₹%.2f"),
-            "Category": st.column_config.SelectboxColumn(
-                "Category",
-                options=ALL_CATEGORIES,
-                required=True,
-            ),
-            "Sub-Category": st.column_config.SelectboxColumn(
-                "Sub-Category",
-                options=ALL_SUB_CATEGORIES,
-                required=True,
-            ),
-        },
-        key="statement_editor",
-    )
+    st.markdown("### 📝 Categorize Transactions (Sub-Categories Filtered by Category)")
+    tabs = st.tabs([f"{cat} ({len(df_view[df_view['Category'] == cat])})" for cat in ALL_CATEGORIES])
 
-    if not edited_df.equals(df_view):
-        st.session_state["statement_df"] = edited_df
+    new_df = df_view.copy()
+    for tab, cat in zip(tabs, ALL_CATEGORIES):
+        with tab:
+            new_df = render_category_editor(new_df, cat, widget_key=f"editor_{cat}")
+
+    if not new_df.equals(df_view):
+        st.session_state["statement_df"] = new_df
         st.rerun()
 
-    st.markdown("### 📂 Expense Breakdown by Sub-Category")
-    expenses_df = st.session_state["statement_df"][
-        st.session_state["statement_df"]["Category"] == "Expenses"
-    ]
-    if not expenses_df.empty:
-        sub_summary = (
-            expenses_df.groupby("Sub-Category", as_index=False)["Debit"]
-            .agg(Transactions="count", Total_Expense="sum")
-            .sort_values("Total_Expense", ascending=False)
-        )
-        st.dataframe(
-            sub_summary.style.format({"Total_Expense": "₹{:,.2f}"}),
-            use_container_width=True,
-            hide_index=True,
-        )
-    else:
-        st.info("No rows currently categorized under **Expenses**.")
+    st.markdown("### 📊 Category Summary")
+    cat_summary = build_category_summary(st.session_state["statement_df"])
+    st.dataframe(
+        cat_summary.style.format(
+            {
+                "Total Debit": "₹{:,.2f}",
+                "Total Credit": "₹{:,.2f}",
+                "Net (Credit - Debit)": "₹{:,.2f}",
+            }
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.markdown("### 📂 Sub-Category Breakdown by Category")
+    for cat in CATEGORY_MAP:
+        cat_rows = st.session_state["statement_df"][
+            st.session_state["statement_df"]["Category"] == cat
+        ]
+        with st.expander(f"{cat} — Sub-Category Totals ({len(cat_rows)} rows)"):
+            if not cat_rows.empty:
+                sub_table = (
+                    cat_rows.groupby("Sub-Category", as_index=False)
+                    .agg(
+                        Transactions=("Description", "count"),
+                        Total_Debit=("Debit", "sum"),
+                        Total_Credit=("Credit", "sum"),
+                    )
+                    .sort_values(["Total_Debit", "Total_Credit"], ascending=False)
+                )
+                st.dataframe(
+                    sub_table.style.format(
+                        {
+                            "Total_Debit": "₹{:,.2f}",
+                            "Total_Credit": "₹{:,.2f}",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.caption("No transactions assigned to this category yet.")
 else:
     st.info("Select your bank format in the sidebar, upload a CSV or XLSX statement, and click **Load Statement**.")

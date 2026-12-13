@@ -21,8 +21,65 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# --- 2. BANK COLUMN MAPPINGS & EXTRACTION ---
-# Optional 'balance' key: set to column name if your statement includes a running/closing balance column, or None
+# --- 2. EXACT TAXONOMY (NO AUTO-FILLS) ---
+CATEGORY_MAP: dict[str, list[str]] = {
+    "Income": [
+        "Salary",
+        "Other Credits",
+        "Stake Income",
+        "Investment Returns",
+        "House",
+        "Happay Reimb",
+        "Jaipur Trip",
+        "Interbank Fund Transfer",
+        "Cash deposit",
+    ],
+    "Expenses": [
+        "Food",
+        "Fuel",
+        "House exp",
+        "Personal",
+        "Stake Expense",
+        "Misc",
+        "Jaipur Trip",
+        "Happay Exp",
+        "House exp new",
+        "Sports",
+        "Interbank Fund Transfer",
+    ],
+    "Investments": [
+        "Mutual Funds",
+        "Stock",
+        "FNO",
+        "Gold",
+        "Investment Capital Return",
+        "FNO Return",
+        "ETF",
+        "Mutual Funds before tracking",
+        "Mutual Funds new",
+    ],
+    "Savings": [
+        "Salary Amt",
+        "Extra income",
+        "Savings Withdrawn",
+        "Slice Account",
+    ],
+}
+
+ALL_CATEGORIES = list(CATEGORY_MAP.keys()) + ["Action Required"]
+ALL_SUB_CATEGORIES = sorted(
+    {sub for subs in CATEGORY_MAP.values() for sub in subs} | {"Uncategorized"}
+)
+
+
+def init_blank_categories(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["Category"] = "Action Required"
+    out["Sub-Category"] = "Uncategorized"
+    return out
+
+
+# --- 3. BANK COLUMN MAPPINGS & EXTRACTION ---
 MAPPINGS = {
     "HDFC Bank": {
         "date": "Date",
@@ -92,12 +149,13 @@ def process_initial_data(
         first_bal = float(bal_series.iloc[0])
         first_debit = float(std["Debit"].iloc[0])
         first_credit = float(std["Credit"].iloc[0])
-        # Balance after first row = opening + credit_0 - debit_0 => opening = bal_0 - credit_0 + debit_0
         opening_balance = first_bal - first_credit + first_debit
     else:
         opening_balance = float(manual_opening_balance)
         closing_balance = opening_balance + total_credit - total_debit
         std["Calculated Balance"] = opening_balance + (std["Credit"] - std["Debit"]).cumsum()
+
+    std = init_blank_categories(std)
 
     summary = {
         "opening_balance": opening_balance,
@@ -109,7 +167,7 @@ def process_initial_data(
     return std, summary
 
 
-# --- 3. SIDEBAR UPLOADER ---
+# --- 4. SIDEBAR UPLOADER ---
 with st.sidebar:
     st.markdown("### 🛠️ Statement Upload")
     bank_choice = st.selectbox("Select Bank Format", list(MAPPINGS.keys()))
@@ -143,7 +201,7 @@ with st.sidebar:
             except Exception as exc:
                 st.error(f"Could not process file: {exc}")
 
-# --- 4. MAIN VIEW ---
+# --- 5. MAIN VIEW ---
 st.markdown(
     """<div class="dashboard-title"><h1>⚡ MoneyMentor <span style='color:#FFD700;'>Pro</span></h1></div>""",
     unsafe_allow_html=True,
@@ -165,6 +223,48 @@ if "statement_df" in st.session_state:
         delta=f"₹{summary['net_flow']:,.2f} net",
     )
 
-    st.dataframe(df_view, use_container_width=True)
+    st.markdown("### 📝 Transactions & Categories")
+    edited_df = st.data_editor(
+        df_view,
+        use_container_width=True,
+        num_rows="fixed",
+        column_config={
+            "Debit": st.column_config.NumberColumn("Debit (₹)", format="₹%.2f"),
+            "Credit": st.column_config.NumberColumn("Credit (₹)", format="₹%.2f"),
+            "Category": st.column_config.SelectboxColumn(
+                "Category",
+                options=ALL_CATEGORIES,
+                required=True,
+            ),
+            "Sub-Category": st.column_config.SelectboxColumn(
+                "Sub-Category",
+                options=ALL_SUB_CATEGORIES,
+                required=True,
+            ),
+        },
+        key="statement_editor",
+    )
+
+    if not edited_df.equals(df_view):
+        st.session_state["statement_df"] = edited_df
+        st.rerun()
+
+    st.markdown("### 📂 Expense Breakdown by Sub-Category")
+    expenses_df = st.session_state["statement_df"][
+        st.session_state["statement_df"]["Category"] == "Expenses"
+    ]
+    if not expenses_df.empty:
+        sub_summary = (
+            expenses_df.groupby("Sub-Category", as_index=False)["Debit"]
+            .agg(Transactions="count", Total_Expense="sum")
+            .sort_values("Total_Expense", ascending=False)
+        )
+        st.dataframe(
+            sub_summary.style.format({"Total_Expense": "₹{:,.2f}"}),
+            use_container_width=True,
+            hide_index=True,
+        )
+    else:
+        st.info("No rows currently categorized under **Expenses**.")
 else:
     st.info("Select your bank format in the sidebar, upload a CSV or XLSX statement, and click **Load Statement**.")
